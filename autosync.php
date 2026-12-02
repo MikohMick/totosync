@@ -17,6 +17,41 @@ define( 'TOTOSYNC_AUTOSYNC_IV_OPT', 'totosync_autosync_interval' );
 // Register the Action Scheduler callback.
 add_action( TOTOSYNC_AUTOSYNC_HOOK, 'totosync_autosync_run' );
 
+// Keep the job alive: if auto-sync is on and its job is missing, put it back.
+add_action( 'init', 'totosync_autosync_ensure', 50 );
+add_action( 'admin_notices', 'totosync_autosync_notice' );
+
+function totosync_autosync_ensure( $force = false ) {
+    if ( ! get_option( TOTOSYNC_AUTOSYNC_EN_OPT, false ) || ! function_exists( 'as_schedule_recurring_action' ) ) {
+        return;
+    }
+    if ( true !== $force && get_transient( 'totosync_autosync_checked' ) ) {
+        return;
+    }
+    set_transient( 'totosync_autosync_checked', 1, 5 * MINUTE_IN_SECONDS );
+    if ( false === as_next_scheduled_action( TOTOSYNC_AUTOSYNC_HOOK, [], TOTOSYNC_AUTOSYNC_GROUP ) ) {
+        $interval = max( 900, (int) get_option( TOTOSYNC_AUTOSYNC_IV_OPT, 1800 ) );
+        as_schedule_recurring_action( time() + 60, $interval, TOTOSYNC_AUTOSYNC_HOOK, [], TOTOSYNC_AUTOSYNC_GROUP );
+    }
+}
+
+/** Tell the shop when auto-sync is late or failing. */
+function totosync_autosync_notice() {
+    if ( ! current_user_can( 'manage_woocommerce' ) || ! get_option( TOTOSYNC_AUTOSYNC_EN_OPT, false ) ) {
+        return;
+    }
+    $last  = (int) get_option( TOTOSYNC_LAST_OPT, 0 );
+    $limit = max( 2 * HOUR_IN_SECONDS, 3 * (int) get_option( TOTOSYNC_AUTOSYNC_IV_OPT, 1800 ) );
+    if ( time() - $last < $limit ) {
+        return;
+    }
+    $err = get_option( TOTOSYNC_ERR_OPT, [] );
+    echo '<div class="notice notice-error"><p><strong>ToToSync:</strong> stock has not been updated from the POS '
+       . ( $last ? 'for ' . esc_html( human_time_diff( $last, time() ) ) : 'yet' ) . '. '
+       . ( ! empty( $err['message'] ) ? 'Last error: ' . esc_html( $err['message'] ) . '. ' : '' )
+       . '<a href="' . esc_url( admin_url( 'admin.php?page=totosync' ) ) . '">Open ToToSync</a></p></div>';
+}
+
 // ── Log file ──────────────────────────────────────────────────────────────────
 
 function totosync_autosync_log_path() {
@@ -108,7 +143,8 @@ function totosync_autosync_save_settings( $enabled, $interval_seconds ) {
                 TOTOSYNC_AUTOSYNC_GROUP
             );
         }
-        // If enabled with no change: no action needed.
+        // Enabled with no change: make sure the job really exists.
+        totosync_autosync_ensure( true );
     } else {
         totosync_autosync_cancel();
     }
@@ -117,7 +153,13 @@ function totosync_autosync_save_settings( $enabled, $interval_seconds ) {
 // ── Action Scheduler callback ─────────────────────────────────────────────────
 
 function totosync_autosync_run() {
-    totosync_run_sync();
+    $result = totosync_run_sync();
+    if ( is_wp_error( $result ) ) {
+        if ( 'totosync_busy' !== $result->get_error_code() ) {
+            totosync_autosync_write_log( [ [ 'type' => 'error', 'message' => $result->get_error_message() ] ] );
+        }
+        return;
+    }
     // totosync_run_sync() saves its log to TOTOSYNC_LOG_OPT — read it back
     // and overwrite the autosync log file so the UI can display it.
     $log = get_option( TOTOSYNC_LOG_OPT, [] );

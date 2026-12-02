@@ -5,7 +5,7 @@
  * Description: Syncs featured products from POS API into WooCommerce — variable products,
  *              attributes (Colour + Measurement), images, prices, and live stock levels.
  *              Supports manual sync and configurable auto-sync (15 / 30 / 60 min).
- * Version:     2.4.0
+ * Version:     2.7.0
  * Author:      rindradev@gmail.com
  * Requires at least: 5.8
  * Requires PHP: 7.4
@@ -18,12 +18,13 @@ defined( 'ABSPATH' ) || exit;
 // Constants
 // ─────────────────────────────────────────────────────────────────────────────
 
-define( 'TOTOSYNC_VERSION',   '2.4.0' );
+define( 'TOTOSYNC_VERSION',   '2.7.0' );
 define( 'TOTOSYNC_POS_IP',    '197.248.191.179' );
 define( 'TOTOSYNC_API_URL',   'http://shop.ruelsoftware.co.ke/api/FeaturedProducts/' . TOTOSYNC_POS_IP );
 define( 'TOTOSYNC_LOG_OPT',   'totosync_sync_log' );
 define( 'TOTOSYNC_LAST_OPT',  'totosync_last_sync' );
 define( 'TOTOSYNC_PROG_KEY',  'totosync_progress' );
+define( 'TOTOSYNC_ERR_OPT',   'totosync_last_error' );
 
 // ── Test mode ──────────────────────────────────────────────────────────────────
 // Set to a positive integer to process only that many API items across a curated
@@ -54,6 +55,7 @@ add_action( 'wp_ajax_totosync_autosync_save', 'totosync_ajax_autosync_save' );
 add_action( 'wp_ajax_totosync_autosync_log',  'totosync_ajax_autosync_log' );
 
 require_once __DIR__ . '/autosync.php';
+require_once __DIR__ . '/display.php';
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Activation / Deactivation
@@ -64,6 +66,8 @@ function totosync_activate() {
     if ( ! get_option( 'totosync_listener_secret' ) ) {
         update_option( 'totosync_listener_secret', wp_generate_password( 32, false ), false );
     }
+    // Deactivation cancels the auto-sync job but keeps the setting, so put the job back.
+    delete_transient( 'totosync_autosync_checked' );
 }
 
 function totosync_deactivate() {
@@ -442,7 +446,7 @@ function totosync_debug_sync_sku( $target_sku ) {
     // ── Step 5: Run the sync for ALL items in this product group ──────────────
     $log[] = [ 'type' => 'info', 'message' => '⑤ Running sync for the full product group…' ];
     $debug_parent_id = 0;
-    foreach ( $siblings as $sibling ) {
+    foreach ( totosync_normalise_group( array_values( $siblings ) ) as $sibling ) {
         $result = totosync_process_product( $sibling );
         $log[]  = $result;
         if ( ! empty( $result['parent_id'] ) ) {
@@ -511,13 +515,47 @@ function totosync_ajax_poll() {
 // Sync runner
 // ─────────────────────────────────────────────────────────────────────────────
 
+/**
+ * Run one sync, never two at once. The MySQL lock frees itself if PHP is killed,
+ * so a crashed run cannot block the next one.
+ *
+ * @return bool|WP_Error true when finished, WP_Error when the API failed or a sync is already running.
+ */
 function totosync_run_sync() {
+    global $wpdb;
+    $lock = substr( 'totosync_' . DB_NAME . '_' . $wpdb->prefix, 0, 60 );
+    if ( '1' !== (string) $wpdb->get_var( $wpdb->prepare( 'SELECT GET_LOCK(%s, 0)', $lock ) ) ) {
+        return new WP_Error( 'totosync_busy', 'A sync is already running.' );
+    }
+    set_transient( 'totosync_running', time(), 15 * MINUTE_IN_SECONDS );
+    try {
+        $result = totosync_run_sync_locked();
+    } catch ( Throwable $e ) {
+        $result = new WP_Error( 'totosync_exception', $e->getMessage() );
+    } finally {
+        delete_transient( 'totosync_running' );
+        $wpdb->query( $wpdb->prepare( 'SELECT RELEASE_LOCK(%s)', $lock ) );
+    }
+    if ( is_wp_error( $result ) ) {
+        error_log( '[ToToSync] Sync failed: ' . $result->get_error_message() );
+        update_option( TOTOSYNC_ERR_OPT, [ 'time' => time(), 'message' => $result->get_error_message() ], false );
+        return $result;
+    }
+    delete_option( TOTOSYNC_ERR_OPT );
+    return true;
+}
+
+function totosync_run_sync_locked() {
     set_time_limit( 0 );
+    $GLOBALS['totosync_touched'] = [];
+    $held = totosync_held_quantities( 14, true );
 
     $products = totosync_fetch_products();
     if ( is_wp_error( $products ) ) {
-        error_log( '[ToToSync] API fetch failed: ' . $products->get_error_message() );
-        return;
+        return $products;
+    }
+    if ( empty( $products ) ) {
+        return new WP_Error( 'totosync_empty', 'The POS returned no items. Nothing was changed.' );
     }
 
     // Group items by itemName — the name identifies the parent product;
@@ -590,8 +628,11 @@ function totosync_run_sync() {
 
     // Iterate by group so we can call WC_Product_Variable::sync() once per
     // parent after ALL its variations are saved, rather than once per variation.
+    $photos_shared = 0;
     foreach ( $groups as $group_items ) {
+        $group_items       = totosync_normalise_group( $group_items );
         $parent_id_to_sync = 0;
+        $group_parents     = [];
         foreach ( $group_items as $item ) {
             $result = totosync_process_product( $item );
             $log[]  = $result;
@@ -601,19 +642,38 @@ function totosync_run_sync() {
                 }
                 if ( ! empty( $result['parent_id'] ) ) {
                     $parent_id_to_sync = $result['parent_id'];
+                    $group_parents[ (int) $result['parent_id'] ] = true;
                 }
             }
             $processed++;
-            set_transient( TOTOSYNC_PROG_KEY, [ 'processed' => $processed, 'total' => $total ], 15 * MINUTE_IN_SECONDS );
+            if ( 0 === $processed % 25 || $processed === $total ) {
+                set_transient( TOTOSYNC_PROG_KEY, [ 'processed' => $processed, 'total' => $total ], 15 * MINUTE_IN_SECONDS );
+            }
         }
         // Rebuild the variation lookup table once now that every variation in
         // this group has been saved — this is what controls which attribute
         // options are enabled/disabled on the frontend product page.
-        if ( $parent_id_to_sync ) {
-            WC_Product_Variable::sync( $parent_id_to_sync );
-            wc_delete_product_transients( $parent_id_to_sync );
+        foreach ( array_keys( $group_parents ) as $pid ) {
+            $photos_shared += totosync_share_photos( $pid );
+            // Only when something in this product really changed.
+            if ( isset( $GLOBALS['totosync_touched'][ $pid ] ) ) {
+                totosync_prune_terms( $pid );
+                WC_Product_Variable::sync( $pid );
+                wc_delete_product_transients( $pid );
+            }
         }
     }
+    totosync_order_sizes();
+    if ( $photos_shared ) {
+        $log[] = [ 'type' => 'info', 'message' => $photos_shared . ' missing photo(s) filled from another size of the same colour.' ];
+    }
+    if ( $held ) {
+        $log[] = [ 'type' => 'info', 'message' => array_sum( $held ) . ' unit(s) of ' . count( $held ) . ' item(s) held back for online orders not packed yet.' ];
+    }
+    $log[] = [
+        'type'    => 'info',
+        'message' => count( $GLOBALS['totosync_touched'] ) . ' product(s) had changes; the rest were already up to date.',
+    ];
 
     // ── SKU crosscheck ───────────────────────────────────────────────────────
     // Compare every SKU the API sent against the ones confirmed synced.
@@ -644,7 +704,16 @@ function totosync_run_sync() {
             fn( $item ) => trim( $item['itemCode'] ?? '' ),
             $products
         ) ) );
-        $log = array_merge( $log, totosync_trash_removed( $api_skus ) );
+        // Safety: a short POS reply must never empty the shop.
+        $live = (int) $GLOBALS['wpdb']->get_var( "SELECT COUNT(*) FROM {$GLOBALS['wpdb']->posts} WHERE post_type = 'product_variation' AND post_status = 'publish'" );
+        if ( $live > 50 && count( $api_skus ) < 0.7 * $live ) {
+            $log[] = [
+                'type'    => 'error',
+                'message' => 'The POS sent only ' . count( $api_skus ) . ' items but the shop has ' . $live . '. Nothing was removed, in case the reply was incomplete.',
+            ];
+        } else {
+            $log = array_merge( $log, totosync_trash_removed( $api_skus ) );
+        }
     } else {
         $log[] = [
             'type'    => 'info',
@@ -658,13 +727,13 @@ function totosync_run_sync() {
     // Save up to 500 log entries. Always preserve ALL errors and warnings;
     // only trim info/success entries when the cap would otherwise be exceeded.
     $log_cap     = 500;
-    $critical    = array_values( array_filter( $log, fn( $e ) => in_array( $e['type'] ?? '', [ 'error', 'warning' ], true ) ) );
-    $informative = array_values( array_filter( $log, fn( $e ) => ! in_array( $e['type'] ?? '', [ 'error', 'warning' ], true ) ) );
+    $critical    = array_values( array_filter( $log, fn( $e ) => in_array( $e['type'] ?? '', [ 'error', 'warning', 'info' ], true ) ) );
+    $informative = array_values( array_filter( $log, fn( $e ) => ! in_array( $e['type'] ?? '', [ 'error', 'warning', 'info' ], true ) ) );
     $remaining   = max( 0, $log_cap - count( $critical ) );
     $log_to_save = array_merge( $critical, array_slice( $informative, 0, $remaining ) );
     update_option( TOTOSYNC_LOG_OPT, $log_to_save );
 
-    error_log( '[ToToSync] Sync done. ' . $total . ' items processed.' );
+    return true;
 }
 
 /**
@@ -772,13 +841,52 @@ function totosync_fetch_products() {
 // Product processing — entry point per item
 // ─────────────────────────────────────────────────────────────────────────────
 
+/**
+ * Units sold online that the POS does not know about yet: orders on Processing or On hold.
+ * Staff print the POS receipt while packing and mark the order Completed, which releases the hold.
+ * Only recent orders count, so an old forgotten order cannot hold stock for ever.
+ *
+ * @return array<string,int> SKU => units.
+ */
+function totosync_held_quantities( $days = 14, $refresh = false ) {
+    static $held = [];
+    if ( ! $refresh && isset( $held[ $days ] ) ) {
+        return $held[ $days ];
+    }
+    $map    = [];
+    $orders = wc_get_orders( [
+        'limit'        => -1,
+        'type'         => 'shop_order',
+        'status'       => [ 'processing', 'on-hold' ],
+        'date_created' => '>' . ( time() - $days * DAY_IN_SECONDS ),
+    ] );
+    foreach ( $orders as $order ) {
+        foreach ( $order->get_items() as $line ) {
+            $units   = (int) $line->get_meta( '_reduced_stock' ); // what WooCommerce really took off
+            $product = $units > 0 ? $line->get_product() : null;
+            $sku     = $product ? (string) $product->get_sku() : '';
+            if ( '' !== $sku ) {
+                $map[ $sku ] = ( $map[ $sku ] ?? 0 ) + $units;
+            }
+        }
+    }
+    $held[ $days ] = $map;
+    return $map;
+}
+
+/** POS stock minus unpacked online orders, never below zero. */
+function totosync_shop_quantity( $sku, $pos_qty ) {
+    $held = totosync_held_quantities();
+    return max( 0, (int) $pos_qty - (int) ( $held[ $sku ] ?? 0 ) );
+}
+
 function totosync_process_product( array $item ) {
     $name        = trim( $item['itemName']        ?? '' );
     $sku         = trim( $item['itemCode']        ?? '' );
     $colour      = trim( $item['colour']          ?? '' );
     $measurement = trim( $item['measurement']     ?? '' );
     $price       = (float) ( $item['price1']      ?? 0 );
-    $qty         = (int)   ( $item['quantity']    ?? 0 );
+    $qty         = totosync_shop_quantity( $sku, (int) ( $item['quantity'] ?? 0 ) );
     $category    = trim( $item['productCategory'] ?? '' );
     $description = trim( $item['description']     ?? $name );
     $raw_images  = $item['imageUrls']             ?? [];
@@ -821,7 +929,18 @@ function totosync_sync_variable(
     $price, $qty, $category, $description, $images
 ) {
     // 1. Get or create the parent variable product.
-    $parent_id = totosync_get_or_create_parent( $name, $category, $description );
+    //    If the code already lives in a published product (the item was renamed in the POS), keep it there.
+    $parent_id = 0;
+    $known_var = $sku ? wc_get_product_id_by_sku( $sku ) : 0;
+    if ( $known_var && 'product_variation' === get_post_type( $known_var ) ) {
+        $p = (int) wp_get_post_parent_id( $known_var );
+        if ( $p && 'publish' === get_post_status( $p ) && get_post_meta( $p, '_totosync_item_name', true ) ) {
+            $parent_id = $p;
+        }
+    }
+    if ( ! $parent_id ) {
+        $parent_id = totosync_get_or_create_parent( $name, $category, $description );
+    }
     if ( ! $parent_id ) {
         return [ 'type' => 'error', 'message' => "Could not create parent product for '{$name}'" ];
     }
@@ -882,24 +1001,39 @@ function totosync_sync_variable(
  * are SKU-safe even when the same item name appears across many variations.
  */
 function totosync_get_or_create_parent( $name, $category, $description ) {
-    $found = get_posts( [
+    static $known = [];
+    $key = strtolower( $name ) . '|' . $category;
+    if ( isset( $known[ $key ] ) ) {
+        return $known[ $key ];
+    }
+
+    $query = [
         'post_type'      => 'product',
-        'post_status'    => 'any',
+        'post_status'    => [ 'publish', 'draft', 'pending', 'private', 'future' ],
+        'orderby'        => 'ID',
+        'order'          => 'ASC',
         'posts_per_page' => 1,
         'fields'         => 'ids',
         'meta_query'     => [ [ 'key' => '_totosync_item_name', 'value' => $name ] ],
-    ] );
+    ];
+    $found = get_posts( $query );
+    if ( empty( $found ) ) {
+        // Trashed earlier because it left the POS: bring the same product back instead of making a second one.
+        $found = get_posts( array_merge( $query, [ 'post_status' => 'trash' ] ) );
+    }
 
     $cat_id = totosync_get_or_create_category( $category );
 
     if ( ! empty( $found ) ) {
         $product = wc_get_product( $found[0] );
         if ( $product ) {
+            $changed = false;
             // If a previous sync created this as a simple product (e.g. when
             // colour/measurement were absent), convert it to variable in place.
             if ( ! $product->is_type( 'variable' ) ) {
                 wp_set_object_terms( $found[0], 'variable', 'product_type' );
                 $product = new WC_Product_Variable( $found[0] );
+                $changed = true;
             }
             // Merge the API category with whatever categories the client has
             // manually assigned — never wipe out manually-added categories.
@@ -908,13 +1042,21 @@ function totosync_get_or_create_parent( $name, $category, $description ) {
                 $existing_cats = $product->get_category_ids();
                 if ( ! in_array( $cat_id, $existing_cats, true ) ) {
                     $product->set_category_ids( array_values( array_merge( $existing_cats, [ $cat_id ] ) ) );
+                    $changed = true;
                 }
             }
             // Restore from trash if it was removed previously.
-            $product->set_status( 'publish' );
-            $product->save();
+            if ( 'publish' !== $product->get_status( 'edit' ) ) {
+                $product->set_status( 'publish' );
+                $changed = true;
+            }
+            if ( $changed ) {
+                $product->save();
+                $GLOBALS['totosync_touched'][ (int) $found[0] ] = true;
+            }
         }
-        return (int) $found[0];
+        $known[ $key ] = (int) $found[0];
+        return $known[ $key ];
     }
 
     $product = new WC_Product_Variable();
@@ -928,6 +1070,8 @@ function totosync_get_or_create_parent( $name, $category, $description ) {
 
     if ( $id ) {
         update_post_meta( $id, '_totosync_item_name', $name );
+        $GLOBALS['totosync_touched'][ $id ] = true;
+        $known[ $key ] = (int) $id;
     }
 
     return $id ?: false;
@@ -1013,7 +1157,10 @@ function totosync_add_term_to_parent( $parent_id, $taxonomy, $attr_id, $term_id 
     // 1. Append the term to the product's taxonomy relationship.
     //    $append=true means existing terms are NEVER replaced — only new
     //    ones are added — so every variation's terms accumulate correctly.
-    wp_set_object_terms( $parent_id, [ $term_id ], $taxonomy, /* append */ true );
+    if ( ! has_term( $term_id, $taxonomy, $parent_id ) ) {
+        wp_set_object_terms( $parent_id, [ $term_id ], $taxonomy, /* append */ true );
+        $GLOBALS['totosync_touched'][ $parent_id ] = true;
+    }
 
     // 2. Ensure the attribute definition row exists in _product_attributes.
     //    For taxonomy attributes WooCommerce ignores the 'value' field and
@@ -1055,11 +1202,21 @@ function totosync_get_or_create_variation(
     if ( $variation_id ) {
         $variation = wc_get_product( $variation_id );
         if ( $variation && $variation->is_type( 'variation' ) ) {
-            $variation->set_regular_price( $price );
-            $variation->set_description( $description );
-            $variation->set_status( 'publish' ); // Restore if previously trashed.
-            totosync_set_stock( $variation, $qty );
-            $variation->save();
+            // Save only when the POS really differs from the shop.
+            $same = (float) $variation->get_regular_price( 'edit' ) === (float) $price
+                && (string) $variation->get_description( 'edit' ) === (string) $description
+                && 'publish' === $variation->get_status( 'edit' )
+                && true === $variation->get_manage_stock( 'edit' )
+                && (int) $variation->get_stock_quantity( 'edit' ) === (int) $qty
+                && ( $qty > 0 ? 'instock' : 'outofstock' ) === $variation->get_stock_status( 'edit' );
+            if ( ! $same ) {
+                $variation->set_regular_price( $price );
+                $variation->set_description( $description );
+                $variation->set_status( 'publish' ); // Restore if previously trashed.
+                totosync_set_stock( $variation, $qty );
+                $variation->save();
+                $GLOBALS['totosync_touched'][ $parent_id ] = true;
+            }
             totosync_write_variation_attrs( $variation_id, $colour, $measurement );
             return $variation_id;
         }
@@ -1094,6 +1251,7 @@ function totosync_get_or_create_variation(
             $child->set_status( 'publish' ); // Restore if previously trashed.
             totosync_set_stock( $child, $qty );
             $child->save();
+            $GLOBALS['totosync_touched'][ $parent_id ] = true;
             totosync_write_variation_attrs( $child_id, $colour, $measurement );
             return $child_id;
         }
@@ -1110,6 +1268,7 @@ function totosync_get_or_create_variation(
     $new_id = $variation->save();
 
     if ( $new_id ) {
+        $GLOBALS['totosync_touched'][ $parent_id ] = true;
         totosync_write_variation_attrs( $new_id, $colour, $measurement );
     }
 
@@ -1136,10 +1295,20 @@ function totosync_write_variation_attrs( $variation_id, $colour, $measurement ) 
     // Only write postmeta for attributes that are actually set — an empty string
     // tells WooCommerce to match "any" value, making variations indistinguishable.
     if ( $colour !== '' ) {
-        update_post_meta( $variation_id, 'attribute_pa_colour', sanitize_title( $colour ) );
+        totosync_set_attr( $variation_id, 'attribute_pa_colour', sanitize_title( $colour ) );
     }
     if ( $measurement !== '' ) {
-        update_post_meta( $variation_id, 'attribute_pa_measurement', sanitize_title( $measurement ) );
+        totosync_set_attr( $variation_id, 'attribute_pa_measurement', sanitize_title( $measurement ) );
+    }
+}
+
+/** Write one attribute and mark the product as changed only when it differs. */
+function totosync_set_attr( $variation_id, $key, $slug ) {
+    if ( (string) get_post_meta( $variation_id, $key, true ) !== $slug ) {
+        update_post_meta( $variation_id, $key, $slug );
+        clean_post_cache( $variation_id );
+        wc_delete_product_transients( $variation_id );
+        $GLOBALS['totosync_touched'][ (int) wp_get_post_parent_id( $variation_id ) ] = true;
     }
 }
 
@@ -1167,7 +1336,7 @@ function totosync_get_or_create_category( $name ) {
  * Transform a raw image URL from the POS API:
  *
  *   ftp://197.248.191.179/items_images/foo.png  →  http://197.248.191.179/items_images/foo.png
- *   ftp://192.168.0.30/items_images/foo.png     →  false   (private IP — skip image, keep product)
+ *   ftp://192.168.0.30/items_images/foo.png     →  http://197.248.191.179/items_images/foo.png   (same file, public address)
  *   http://197.248.191.179/foo.png              →  returned as-is
  *
  * Products whose imageUrls are ALL private/unreachable are still synced
@@ -1189,11 +1358,14 @@ function totosync_transform_image_url( $url ) {
     $host   = $parsed['host'] ?? '';
     $path   = $parsed['path'] ?? '/';
 
-    // Any private / reserved / loopback address → skip the image.
-    // The product is still synced; the thumbnail will be attached on the next
-    // sync run once the API starts returning a reachable public-IP URL.
+    // The POS sometimes gives its shop-network address (192.168.x.x). The same file
+    // is on the POS public address, so use that one instead (2.6.1).
     if ( totosync_is_private_host( $host ) ) {
-        return false;
+        if ( '' === $host || ! in_array( $scheme, [ 'ftp', 'http', 'https' ], true ) ) {
+            return false;
+        }
+        $host   = TOTOSYNC_POS_IP;
+        $scheme = 'ftp';
     }
 
     if ( $scheme === 'ftp' ) {
@@ -1249,8 +1421,21 @@ function totosync_attach_image( $post_id, $url ) {
     require_once ABSPATH . 'wp-admin/includes/image.php';
     require_once ABSPATH . 'wp-admin/includes/media.php';
 
+    // The same POS photo is stored once and shared.
+    $same = get_posts( [ 'post_type' => 'attachment', 'post_status' => 'inherit', 'posts_per_page' => 1, 'fields' => 'ids', 'no_found_rows' => true,
+        'meta_query' => [ [ 'key' => '_totosync_src', 'value' => $url ] ] ] );
+    if ( $same ) {
+        set_post_thumbnail( $post_id, $same[0] );
+        return (int) $same[0];
+    }
+
+    $failed = (int) get_post_meta( $post_id, '_totosync_img_failed', true );
+    if ( $failed && time() - $failed < DAY_IN_SECONDS ) {
+        return false; // tried within the last day
+    }
     $tmp = download_url( $url, 15 ); // 15-second timeout — skip slow/hung image servers
     if ( is_wp_error( $tmp ) ) {
+        update_post_meta( $post_id, '_totosync_img_failed', time() );
         error_log( '[ToToSync] download_url failed (' . $url . '): ' . $tmp->get_error_message() );
         return false;
     }
@@ -1282,6 +1467,8 @@ function totosync_attach_image( $post_id, $url ) {
         return false;
     }
 
+    delete_post_meta( $post_id, '_totosync_img_failed' );
+    update_post_meta( $attachment_id, '_totosync_src', $url );
     set_post_thumbnail( $post_id, $attachment_id );
     return $attachment_id;
 }

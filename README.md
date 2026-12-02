@@ -123,6 +123,26 @@ installed and enabled. You can also check the schedule under
 
 ## Changelog
 
+### 2.7.0
+- Shop stock = POS stock minus units in online orders that are not packed yet
+  (Processing / On hold, last 14 days). Marking the order Completed releases the hold.
+
+### 2.6.1
+- POS photo links that use the shop-network address (192.168.x.x) are fetched
+  from the POS public address instead.
+
+### 2.6.0
+- Colour swatches use the product's own photo of that colour.
+- Sizes of the same colour share a photo; a new POS photo is stored once.
+- Sizes shown in age / number order; different spellings of a size are merged.
+- Items renamed in the POS stay in their existing product.
+
+### 2.5.0
+- Auto-sync puts its job back if it goes missing, and saving always ensures it.
+- Two syncs can no longer run together; only changed items are saved.
+- Admin notice when stock has not been updated; nothing is removed when the POS
+  sends far fewer items than the shop has.
+
 ### 2.3.0
 - Added configurable Auto Sync using WooCommerce's Action Scheduler (no server
   cron required). Interval choices: 15 / 30 / 60 minutes.
