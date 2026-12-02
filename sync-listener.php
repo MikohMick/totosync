@@ -45,10 +45,6 @@ if ( function_exists( 'fastcgi_finish_request' ) ) {
 ignore_user_abort( true );
 set_time_limit( 0 );
 
-set_transient( 'totosync_running', time(), 10 * MINUTE_IN_SECONDS );
-
 if ( function_exists( 'totosync_run_sync' ) ) {
-    totosync_run_sync();
+    totosync_run_sync(); // takes its own lock and sets/clears the running flag
 }
-
-delete_transient( 'totosync_running' );
